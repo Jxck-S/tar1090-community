@@ -136,6 +136,9 @@ PlaneObject.prototype.setNull = function() {
     this.msgs978   = 0;
     this.messageRate = 0;
     this.messageRateOld = 0;
+
+    this.airline = null;
+    this.airlineKey = null;
 };
 
 function planeCloneState(target, source) {
@@ -734,10 +737,14 @@ PlaneObject.prototype.getMarkerColor = function(options) {
         l += ColorByAlt.mlat.l;
     }
 
-    if (atcStyle && (this.squawk == '7700' || this.squawk == '7600' || this.squawk == '7500')) {
-        h = 0;
-        s = 100;
-        l = 40;
+    if (atcStyle) {
+        h = 120; s = 90; l = 50;
+        if (this.selected && !SelectedAllPlanes && !onlySelected) {
+            s = 5; l = 95;
+        }
+        if (this.squawk == '7700' || this.squawk == '7600' || this.squawk == '7500') {
+            h = 0; s = 100; l = 45;
+        }
     }
 
     if (h < 0) {
@@ -839,8 +846,9 @@ PlaneObject.prototype.updateIcon = function() {
     let labelText = null;
 
     if ( g.enableLabels && (!multiSelect || (multiSelect && this.selected)) &&
+        (this.dataSource != "ais" || g.zoomLvl >= labelZoomAIS) &&
         (
-            (g.zoomLvl >= labelZoom && this.altitude != "ground" && this.dataSource != "ais")
+            (g.zoomLvl >= labelZoom && this.altitude != "ground")
             || (g.zoomLvl >= labelZoomGround - 2 && this.speed > 5 && !this.fakeHex)
             || (g.zoomLvl >= labelZoomGround + 0 && !this.fakeHex)
             || (g.zoomLvl >= labelZoomGround + 1)
@@ -848,13 +856,13 @@ PlaneObject.prototype.updateIcon = function() {
         )
     ) {
         let callsign = "";
-        if (this.flight && this.flight.trim() && !(this.dataSource == "ais" && !g.extendedLabels))
+        if (this.flight && this.flight.trim())
             callsign =  this.flight.trim();
         else if (this.registration)
             callsign =  'reg: ' + this.registration;
         else
             callsign =   'hex: ' + this.icao;
-        if ((useRouteAPI || this.dataSource == "ais") && this.routeString) {
+        if (useRouteAPI && this.dataSource != "ais" && this.routeString) {
             if (0 && g.extendedLabels) {
                 callsign += ' - ' + this.routeString;
             } else {
@@ -875,18 +883,31 @@ PlaneObject.prototype.updateIcon = function() {
 
         labelText = "";
         if (atcStyle) {
-            labelText += callsign + '\n';
-            labelText += altString + '\n';
-            labelText += 'x' + this.squawk;
-            if (this.squawk == '7700' || this.squawk == '7600' || this.squawk == '7500') {
-                if (this.squawk == '7700') {
-                    labelText += '\nEMERGENCY';
-                } else if (this.squawk == '7600') {
-                    labelText += '\nNORDO';
-                } else if (this.squawk == '7500') {
-                    labelText += '\nHIJACK';
-                }
-            }
+            let acid = (this.flight && this.flight.trim()) ? this.flight.trim()
+                : (this.registration ? this.registration : this.icao.toUpperCase());
+            let altText;
+            if (alt === 'ground')
+                altText = 'GND';
+            else if (alt == null)
+                altText = '???';
+            else
+                altText = Math.max(0, Math.round(alt / 100)).toString().padStart(3, '0');
+            let trend = NBSP;
+            if (this.vert_rate > 245)
+                trend = UP_TRIANGLE;
+            else if (this.vert_rate < -245)
+                trend = DOWN_TRIANGLE;
+            let spdText = (this.speed == null) ? '??' : Math.round(this.speed / 10).toString().padStart(2, '0');
+            labelText += acid + '\n';
+            labelText += altText + trend + NBSP + spdText;
+            if (this.icaoType)
+                labelText += '\n' + this.icaoType;
+            if (this.squawk == '7700')
+                labelText += '\nEM';
+            else if (this.squawk == '7600')
+                labelText += '\nRF';
+            else if (this.squawk == '7500')
+                labelText += '\nHJ';
         } else if (g.extendedLabels == 3) {
             if (!windLabelsSlim) {
                 labelText += 'Wind' + NBSP;
@@ -968,12 +989,15 @@ PlaneObject.prototype.updateIcon = function() {
     if (this.styleKey != styleKey || !this.marker.getStyle()) {
         this.styleKey = styleKey;
         let style;
+        let fill = labelFill;
+        if (atcStyle && (this.squawk == '7700' || this.squawk == '7600' || this.squawk == '7500'))
+            fill = labelFillEmerg;
         if (labelText) {
             style = {
                 image: this.markerIcon,
                 text: new ol.style.Text({
                     text: labelText,
-                    fill: labelFill,
+                    fill: fill,
                     backgroundFill: bgFill,
                     stroke: labelStrokeNarrow,
                     textAlign: 'left',
@@ -1798,6 +1822,9 @@ function altitudeLines (segment) {
     //let color = 'hsl(' + colorArr[0].toFixed(0) + ', ' + colorArr[1].toFixed(0) + '%, ' + colorArr[2].toFixed(0) + '%)';
 
     let color = hslToRgb(colorArr);
+
+    if (atcStyle)
+        color = '#0B7A0B';
 
     if (monochromeTracks)
         color = monochromeTracks;
@@ -2796,8 +2823,34 @@ PlaneObject.prototype.setTypeFlagsReg = function(data) {
         if (this.pia)
             this.registration = null;
     }
-    if (data.r) this.registration = `${data.r}`;
+    if (data.r) {
+        const newRegistration = `${data.r}`;
+        if (newRegistration !== this.registration) {
+            this.registration = newRegistration;
+            this.clearAirlineCache();
+        }
+    }
 }
+
+PlaneObject.prototype.clearAirlineCache = function() {
+    this.airline = null;
+    this.airlineKey = null;
+};
+
+PlaneObject.prototype.getAirline = function() {
+    if (!airlineLookup || !operatorsCache || typeof lookupAirlineForCallsign !== 'function') {
+        return null;
+    }
+    const callsign = this.name || '';
+    const registration = this.registration || '';
+    const key = `${callsign}|${registration}`;
+    if (this.airlineKey === key) {
+        return this.airline;
+    }
+    this.airlineKey = key;
+    this.airline = lookupAirlineForCallsign(callsign, registration);
+    return this.airline;
+};
 
 PlaneObject.prototype.checkForDB = function(data) {
     if (!this.dbinfoLoaded && this.icao >= 'ae6620' && this.icao <= 'ae6899') {
@@ -3074,6 +3127,7 @@ function routeDoLookup() {
 }
 
 PlaneObject.prototype.setFlight = function(flight) {
+    const oldName = this.name;
     if (flight == null) {
         if (now - this.flightTs > 10 * 60) {
             this.flight = null;
@@ -3088,6 +3142,9 @@ PlaneObject.prototype.setFlight = function(flight) {
         this.flightTs = now;
 
         this.operatorIcao = this.getOperatorIcao(this.name);
+    }
+    if (this.name !== oldName) {
+        this.clearAirlineCache();
     }
 }
 

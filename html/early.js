@@ -272,12 +272,6 @@ if (customTiles)
 if (customTiles == 'remove')
     loStore.removeItem('customTiles');
 
-const bingKey = usp.get('BingMapsAPIKey');
-if (bingKey)
-    loStore['bingKey'] = bingKey;
-if (bingKey == 'remove')
-    loStore.removeItem('bingKey');
-
 if (usp.has('l3harris') || usp.has('ift')) {
     l3harris = true;
 }
@@ -799,6 +793,8 @@ Toggle.prototype.toggle = function(override, init) {
             jQuery(this.checkbox).addClass('settingsCheckboxChecked');
         }
     }
+
+    TAR && TAR.newUI && TAR.newUI.active && TAR.newUI.syncToggle(this.key, this.state);
 
     if (!init)
         loStore[this.key] = this.state;

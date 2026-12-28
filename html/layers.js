@@ -3,8 +3,6 @@
 
 // Base layers configuration
 //			"url" : "https://{a-c}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-//			"url" : "http://{a-c}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png"
-//			"url" : "http://{a-c}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png"
 //			"url" : "https://korona.geog.uni-heidelberg.de/tiles/roads/x={x}&y={y}&z={z}"
 //			"url" : "https://korona.geog.uni-heidelberg.de/tiles/asterh/x={x}&y={y}&z={z}"
 //			"url" : "https://{a-c}.tile.openstreetmap.de/tiles/osmde/{z}/{x}/{y}.png"
@@ -69,21 +67,6 @@ function createBaseLayers() {
         }),
         name: 'osm',
         title: 'OpenStreetMap',
-        type: 'base',
-    }));
-
-    let basemap_id = "rastertiles/voyager";
-    world.push(new ol.layer.Tile({
-        source: new ol.source.OSM({
-            "url" : "https://{a-d}.basemaps.cartocdn.com/"+ basemap_id + "/{z}/{x}/{y}.png",
-            "attributions" : 'Powered by <a href="https://carto.com">CARTO.com</a>'
-            + ' using data by <a href="http://openstreetmap.org">OpenStreetMap</a>, under <a href="http://www.openstreetmap.org/copyright">ODbL</a>.',
-            attributionsCollapsible: false,
-            maxZoom: 15,
-            transition: tileTransition,
-        }),
-        name: "carto_" + basemap_id,
-        title: 'CARTO.com English',
         type: 'base',
     }));
 
@@ -346,59 +329,6 @@ function createBaseLayers() {
         title: 'GIBS Clouds ' + yesterday,
         type: 'base',
     }));
-    // carto.com basemaps, see the following URLs for details on them:
-    // http://basemaps.cartocdn.com
-    // https://github.com/CartoDB/cartodb/wiki/BaseMaps-available
-
-    let basemaps = [ "dark_all", "dark_nolabels",
-        "light_all", "light_nolabels"
-    ]
-
-    if (1) {
-        for (let i in basemaps) {
-            let basemap_id = basemaps[i];
-
-            world.push(new ol.layer.Tile({
-                source: new ol.source.OSM({
-                    "url" : "https://{a-d}.basemaps.cartocdn.com/"+ basemap_id + "/{z}/{x}/{y}.png",
-                    "attributions" : 'Powered by <a href="https://carto.com">CARTO.com</a>'
-                    + ' using data by <a href="http://openstreetmap.org">OpenStreetMap</a>, under <a href="http://www.openstreetmap.org/copyright">ODbL</a>.',
-                    attributionsCollapsible: false,
-                    maxZoom: 15,
-                    transition: tileTransition,
-                }),
-                name: "carto_" + basemap_id,
-                title: 'CARTO.com ' + basemap_id,
-                type: 'base',
-            }));
-        }
-    }
-
-    if (loStore['bingKey'] != undefined)
-        BingMapsAPIKey = loStore['bingKey'];
-
-    if (BingMapsAPIKey) {
-        world.push(new ol.layer.Tile({
-            source: new ol.source.BingMaps({
-                key: BingMapsAPIKey,
-                imagerySet: 'Aerial',
-                transition: tileTransition,
-            }),
-            name: 'bing_aerial',
-            title: 'Bing Aerial',
-            type: 'base',
-        }));
-        world.push(new ol.layer.Tile({
-            source: new ol.source.BingMaps({
-                key: BingMapsAPIKey,
-                imagerySet: 'RoadOnDemand',
-                transition: tileTransition,
-            }),
-            name: 'bing_roads',
-            title: 'Bing Roads',
-            type: 'base',
-        }));
-    }
 
     if (loStore['mapboxKey'] != undefined)
         MapboxAPIKey = loStore['mapboxKey'];
@@ -720,6 +650,12 @@ function createBaseLayers() {
             extent: naExtent,
         });
 
+        let refreshNoaaRadar = function () {
+            noaaRadarSource.refresh();
+        }
+        refreshNoaaRadar();
+        window.setInterval(refreshNoaaRadar, 5 * 60 * 1000);
+
         us.push(noaaRadar);
     }
 
@@ -774,10 +710,9 @@ function createBaseLayers() {
     }
 
     if (true) {
-        g.getRainviewerLayers = async function(key) {
+        g.getRainviewerMaps = async function() {
             const response = await fetch("https://api.rainviewer.com/public/weather-maps.json", {credentials: "omit",});
-            const jsonData = await response.json();
-            return jsonData[key];
+            return await response.json();
         }
 
         const rainviewerRadar = new ol.layer.Tile({
@@ -789,9 +724,10 @@ function createBaseLayers() {
             zIndex: 99,
         });
         g.refreshRainviewerRadar = async function() {
-            const latestLayer = await g.getRainviewerLayers('radar');
+            const maps = await g.getRainviewerMaps();
+            const past = maps.radar.past;
             const rainviewerRadarSource = new ol.source.XYZ({
-                url: 'https://tilecache.rainviewer.com/v2/radar/' + latestLayer.past[latestLayer.past.length - 1].time + '/512/{z}/{x}/{y}/6/1_1.png',
+                url: maps.host + past[past.length - 1].path + '/512/{z}/{x}/{y}/6/1_1.png',
                 attributions: '<a href="https://www.rainviewer.com/api.html" target="_blank">RainViewer.com</a>',
                 attributionsCollapsible: false,
                 maxZoom: 7,
@@ -854,6 +790,7 @@ function createBaseLayers() {
 
     // Taken from https://www.ais.pansa.pl/mil/pliki/EP_ENR_2_4_en.pdf
     europe.push(createGeoJsonLayer('PL AWACS Orbits', 'plawacsorbits', 'geojson/PL_Mil_AWACS_Orbits.geojson', 'rgba(252, 186, 3, 0.3)', 'rgba(252, 186, 3, 1)', false));
+    europe.push(createGeoJsonLayer('PL A2A Refueling', 'pla2arefueling', 'geojson/PL_Mil_AAR_Zones.geojson', 'rgba(52, 50, 168, 0.3)', 'rgba(52, 50, 168, 1)'));
 
     // Taken from https://english.defensie.nl/binaries/defence/documenten/publications/2022/12/14/milaip-01-23-part-1-gen-part-2-enr/MILAIP_01_2023split_GEN_ENR.pdf
     europe.push(createGeoJsonLayer('NL AWACS Orbits', 'nlawacsorbits', 'geojson/NL_Mil_AWACS_Orbits.geojson', 'rgba(252, 186, 3, 0.3)', 'rgba(252, 186, 3, 1)', false));
