@@ -1,10 +1,14 @@
 User-agent: *
+Allow: /ads.txt
 Disallow: /api/
 Disallow: /mapproxy/
 Disallow: /re-api/
+Disallow: /globe_history/
 
 # Allow all static pages
 Allow: /$
 Allow: /index.html
 Allow: /details.html
 Allow: /leaderboard/index.html
+
+Sitemap: https://globe.adsbexchange.com/airports/sitemap.xml

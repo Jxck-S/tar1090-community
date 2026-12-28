@@ -20,6 +20,8 @@ let tabHidden = false;
 let webgl = false;
 let webglFeatures = new ol.source.Vector();
 let webglLayer;
+let webglOutlineFeatures = new ol.source.Vector();
+let webglOutlineLayer = null;
 let OLMap = null;
 let OLProj = null;
 let OLProjExtent = null;
@@ -87,7 +89,7 @@ let firstFetch = true;
 let debugCounter = 0;
 let pathName = window.location.pathname.replace(/\/+/, '/') || "/";
 let sourcesFilter = null;
-let sources = ['adsb', ['uat', 'adsr'], 'mlat', 'tisb', 'modeS', 'other', 'adsc', 'ais'];
+let sources = ['adsb', ['uat', 'adsr'], 'mlat', 'tisb', 'modeS', 'other', 'adsc', 'sate', 'ais'];
 let flagFilter = null;
 let flagFilterValues = ['military', 'pia', 'ladd', 'uav'];
 let showTrace = false;
@@ -134,7 +136,7 @@ let lastRequestBox = '';
 let nextQuerySelected = 0;
 let enableDynamicCachebusting = false;
 g.lastRefreshInt = 1000;
-let reapTimeout = globeIndex ? 240 : 480;
+let reapTimeout = globeIndex ? 4 * 60 : 15 * 60;
 
 
 let baroCorrectQNH = 1013.25;
@@ -201,7 +203,7 @@ function processAircraft(ac, init, uat) {
     }
 
     const type = isArray ? ac[7] : ac.type;
-    if (g.historyKeep && !g.historyKeep[hex] && type != 'adsc') {
+    if (g.historyKeep && !g.historyKeep[hex] && type != 'adsc' && type != 'sate') {
         return;
     }
 
@@ -213,6 +215,25 @@ function processAircraft(ac, init, uat) {
     // Do we already have this plane object in g.planes?
     // If not make it.
     let plane = g.planes[hex]
+
+    if (!noVanish && plane && g.historyKeep && g.historyKeep[hex] && type != 'adsc' && type != 'sate') {
+        if (now - plane.last_info_server > reapTimeout) {
+
+            //console.log(`deleting ${hex} at ${now}`);
+
+            delete g.planes[plane.icao];
+            for (let i = 0; i < g.planesOrdered.length; ++i) {
+                if (g.planesOrdered[i].icao == hex) {
+                    g.planesOrdered.splice(i, 1);
+                    break;
+                }
+            }
+
+            plane.destroy();
+            plane = null;
+        }
+    }
+
 
     if (!plane) {
         plane = new PlaneObject(hex);
@@ -345,6 +366,8 @@ function processReceiverUpdate(data, init) {
         processAircraft(data.aircraft[j], init, uat);
     }
 }
+let lastGateMint = 0;
+let gateMintPending = false;
 function fetchFail(jqxhr, status, error) {
     try {
         pendingFetches--;
@@ -353,6 +376,32 @@ function fetchFail(jqxhr, status, error) {
             checkMovement();
         }
         status = jqxhr.status;
+        // The gate's 403: re-mint the access token so the next poll carries a
+        // fresh cookie. Rate limited, since one cycle can fail several requests
+        // at once. The clock is local rather than `now`, which only advances on
+        // a successful response. Any other 403 is reported as an error.
+        const gateMintNow = (new Date()).getTime();
+        if ((status == 403 || status == '403') && gateMintNow - lastGateMint > 30000
+            && typeof globeGateActive === 'function' && globeGateActive()
+            && typeof globeGateRefusal === 'function' && globeGateRefusal(jqxhr)
+            && typeof globeEnsureToken === 'function') {
+            lastGateMint = gateMintNow;
+            gateMintPending = true;
+            // Quiet: a refused poll does not bring up the checkbox.
+            globeEnsureToken(true, true, 'live').then(function () {
+                gateMintPending = false;
+                // Refetch on the next tick rather than waiting out the poll
+                // interval, which grows with session age.
+                triggerRefresh++;
+            }, function () {
+                gateMintPending = false;
+            });
+        }
+        // A refusal that a new token may fix is not worth reporting as a
+        // connection problem; the retry surfaces it if it persists.
+        if (gateMintPending) {
+            return;
+        }
         if (jqxhr.readyState == 0) error = "Can't connect to server, check your network!";
         let errText = status + (error ? (": " + error) : "");
         console.log(jqxhr);
@@ -432,7 +481,7 @@ function fetchDone(data) {
             checkMovement();
             if (firstFetch) {
                 firstFetch = false;
-                if (uuid) {
+                if (uuid || filterUuid) {
                     const ext = myExtent(OLMap.getView().calculateExtent(OLMap.getSize()));
                     let jump = true;
                     for (let i = 0; i < g.planesOrdered.length; ++i) {
@@ -472,6 +521,9 @@ function fetchDone(data) {
     }
 }
 
+let operatorsCache = null;
+let operatorsCacheLoaded = false;
+
 function db_load_type_cache() {
     return jQuery.getJSON(databaseFolder + "/icao_aircraft_types2.js").done(function(typeLookupData) {
         g.type_cache = typeLookupData;
@@ -479,6 +531,69 @@ function db_load_type_cache() {
             g.planesOrdered[i].setTypeData();
         }
     });
+}
+
+function db_load_operators_cache() {
+    if (operatorsCacheLoaded) {
+        return jQuery.Deferred().resolve(operatorsCache).promise();
+    }
+    operatorsCacheLoaded = true;
+    return jQuery.getJSON(databaseFolder + "/operators.js").done(function(operatorData) {
+        operatorsCache = operatorData || {};
+    }).fail(function() {
+        operatorsCache = {};
+    });
+}
+
+function lookupAirlineForCallsign(callsign, registration) {
+    if (!airlineLookup || !operatorsCache) {
+        return null;
+    }
+    if (!callsign) {
+        return null;
+    }
+
+    // borrows approach used in FlightGazer, probably could be improved
+    let cs = callsign.replace(/\s/g, '');
+    if (cs.length < 4) {
+        return null;
+    }
+    cs = cs.toUpperCase();
+    let first4 = cs.slice(0, 4);
+    if (/^[A-Z]{4}$/.test(first4)) {
+        return null;
+    }
+    let prefix = cs.slice(0, 3);
+    if (!/^[A-Z]{3}$/.test(prefix)) {
+        return null;
+    }
+    if (registration) {
+        let regNormalized = registration.replace(/[\-\+]/g, '').toUpperCase();
+        if (regNormalized === cs) {
+            return null;
+        }
+    }
+    return operatorsCache[prefix] || null;
+}
+
+function updateSelectedAirline(selected) {
+    if (!airlineLookup) {
+        jQuery('#selected_airline_row').addClass('hidden');
+        jQuery('#selected_airline').updateText('n/a');
+        jQuery('#selected_airline').attr('title', 'Airline lookup disabled');
+        return;
+    }
+    jQuery('#selected_airline_row').removeClass('hidden');
+
+    let operatorData = selected.getAirline ? selected.getAirline() : lookupAirlineForCallsign(selected.name, selected.registration);
+    if (operatorData) {
+        let title = operatorData.c ? operatorData.c + (operatorData.r ? ' / ' + '"' + operatorData.r + '"' : '') : (operatorData.r || '');
+        jQuery('#selected_airline').updateText(operatorData.n || 'n/a');
+        jQuery('#selected_airline').attr('title', title || '');
+    } else {
+        jQuery('#selected_airline').updateText('n/a');
+        jQuery('#selected_airline').attr('title', 'No airline match');
+    }
 }
 
 g.afterLoadDone = false;
@@ -515,7 +630,7 @@ function afterFirstFetch() {
 
         geoMag = geoMagFactory(cof2Obj());
 
-        db_load_type_cache().always(function() {
+        jQuery.when(db_load_type_cache(), db_load_operators_cache()).always(function() {
             refresh();
         });
 
@@ -548,6 +663,13 @@ function fetchData(options) {
         return;
     }
     if (heatmap || replay || showTrace || pTracks || !loadFinished || inhibitFetch) {
+        return;
+    }
+    // A request is only held back once one has actually been refused and a new
+    // token is on its way: the browser may already hold a valid one, and
+    // blocking on that assumption costs a full challenge on every load.
+    // checkMovement calls back every 50 ms, so the wait is self-clearing.
+    if (gateMintPending) {
         return;
     }
     let currentTime = new Date().getTime();
@@ -609,7 +731,30 @@ function fetchData(options) {
         for (let i in uuid) {
             ac_url.push('uuid/?feed=' + uuid[i]);
         }
-    } else if (reApi || filterUuid) {
+    } else if (filterUuid) {
+        for (let i in filterUuid) {
+            let url = 're-api/?' + (binCraft ? 'binCraft' : 'json');
+            url += zstd ? '&zstd' : '';
+            url += onlyMilitary ? '&filter_mil' : '';
+            lastRequestBox = requestBoxString();
+
+            if (firstFetch) {
+                url += '&box=-90,90,-180,180';
+            } else {
+                url += '&box=' + lastRequestBox;
+            }
+
+            if (SelPlanes.length > 0) {
+                url += '&find_hex='
+                for (let k in SelPlanes) {
+                    url += SelPlanes[k].icao + ','
+                }
+                url = url.slice(0, -1); // remove trailing comma
+            }
+            url += '&filter_uuid=' + filterUuid[i];
+            ac_url.push(url);
+        }
+    } else if (reApi) {
         let url = 're-api/?' + (binCraft ? 'binCraft' : 'json');
         url += zstd ? '&zstd' : '';
         url += onlyMilitary ? '&filter_mil' : '';
@@ -638,10 +783,6 @@ function fetchData(options) {
                 }
                 url = url.slice(0, -1); // remove trailing comma
             }
-        }
-
-        if (filterUuid) {
-            url += '&filter_uuid=' + filterUuid;
         }
 
         ac_url.push(url);
@@ -1287,24 +1428,12 @@ function earlyInitPage() {
         },
         beforeShowDay: function(date) {
             var icao = activeDatesIcao();
-            if (!enableActiveDates || !icao || !ActivityHistory.hasFetched(icao)) return [true, '', ''];
-            var todayStr = ActivityHistory.toDateStr(new Date());
-            // Format the cell with the datepicker's OWN formatter — the exact code
-            // path that produces the onSelect "YYYY-MM-DD" string — so the highlight
-            // key can never drift from the selected-date key. (Reads local getters
-            // internally: the cell is local-midnight and its printed day = the UTC
-            // day it loads. Using UTC getters here rolled it back east of UTC — AX-916 bug 1.)
+            if (!enableActiveDates || !icao) return [true, '', ''];
+            // Datepicker's own formatter so the key matches onSelect exactly (UTC getters drift east — AX-916 bug 1).
             var dateStr = jQuery.datepicker.formatDate('yy-mm-dd', date);
-            if (dateStr === todayStr) return [true, '', ''];
-            var dates = ActivityHistory.datesByIcao[icao];
-            // Empty dates array — pre-2022-only aircraft; all days navigable, no highlights.
-            if (!dates || !dates.length) return [true, '', ''];
-            var activeSet = ActivityHistory.getActiveDatesSet(icao);
-            if (activeSet[dateStr]) return [true, 'hist-active-date', ''];
-            // Before the oldest known active date — no dataset coverage, but globe history
-            // may exist; leave enabled so the user can free-step into that era.
-            if (dateStr < dates[dates.length - 1]) return [true, '', ''];
-            return [false, '', 'No activity'];
+            if (ActivityHistory.isNoActivityDay(icao, dateStr)) return [false, '', 'No activity'];  // blocked (incl. today if idle)
+            var green = ActivityHistory.getActiveDatesSet(icao)[dateStr] ? 'hist-active-date' : '';
+            return [true, green, ''];                                                               // selectable (± green)
         },
         onChangeMonthYear: function(year, month) {
             var icao = SelectedPlane ? SelectedPlane.icao : null;
@@ -1796,6 +1925,8 @@ jQuery('#selected_altitude_geom1')
 
     if (aggregator) {
         jQuery('#aggregator_header').show();
+        if (enableTailvisionLink)
+            jQuery('#tailvision_link').removeClass('hidden');
         jQuery('#credits').show();
         if (!onMobile) {
             jQuery('#creditsSelected').show();
@@ -1841,6 +1972,7 @@ function initLegend(colors) {
     if (aiscatcher_server)
         html += '<div class="legendTitle" style="background-color:' + colors['ais'] + ';">AIS</div>';
     html += '<div class="legendTitle" style="background-color:' + colors['adsc'] + `;">${jaeroLabel}</div>`;
+    html += '<div class="legendTitle" style="background-color:' + colors['sate'] + `;">${sateLabel}</div>`;
 
     document.getElementById('legend').innerHTML = html;
 }
@@ -1859,9 +1991,10 @@ function initSourceFilter(colors) {
     html += createFilter(colors['modeS'], 'Mode-S', sources[4]);
     html += createFilter(colors['other'], 'Other', sources[5]);
     html += createFilter(colors['adsc'], jaeroLabel, sources[6]);
+    html += createFilter(colors['sate'], sateLabel, sources[7]);
 
     if (aiscatcher_server) {
-        html += createFilter(colors['ais'], 'AIS', sources[7]);
+        html += createFilter(colors['ais'], 'AIS', sources[8]);
     }
 
     document.getElementById('sourceFilter').innerHTML = html;
@@ -2350,8 +2483,10 @@ function processBoat(feature, now, last) {
 
     ac.type = 'ais';
     ac.gs = pr.speed;
-    ac.flight = pr.callsign;
-    ac.r = pr.shipname;
+    // Maritime callsign is the ITU ship-station license - a registration-
+    // role identifier, not an operational one. A vessel is hailed by NAME.
+    ac.flight = pr.shipname || pr.callsign || String(pr.mmsi);
+    ac.r = pr.callsign;
     ac.seen = now - pr.last_signal;
 
     ac.messages  = pr.count;
@@ -2414,7 +2549,6 @@ function startPage() {
 
     if (replay) {
         showReplayBar();
-        loadReplay(replay.ts);
     }
 
     if (heatmap) {
@@ -2544,6 +2678,9 @@ function webglAddLayer() {
 
         layers.push(webglLayer);
 
+        if (!heatmap && sateNoAltOutlineColor != null)
+            webglAddOutlineLayer(glStyle);
+
         webgl = true;
 
         // only test webgl once in every browser
@@ -2577,6 +2714,28 @@ function webglAddLayer() {
     return success;
 }
 
+// silhouettes below webglLayer icons, used for icons with their own outline color
+function webglAddOutlineLayer(glStyle) {
+    try {
+        webglOutlineLayer = new ol.layer.WebGLPoints({
+            name: 'webglOutlineLayer',
+            type: 'overlay',
+            source: webglOutlineFeatures,
+            declutter: false,
+            zIndex: 199,
+            style: glStyle,
+            renderBuffer: renderBuffer,
+        });
+        layers.push(webglOutlineLayer);
+        webglLayer.on('change:visible', function() {
+            webglOutlineLayer && webglOutlineLayer.setVisible(webglLayer.getVisible());
+        });
+    } catch (error) {
+        console.error(error);
+        webglOutlineLayer = null;
+    }
+}
+
 function webglInit() {
     let init = true;
 
@@ -2604,9 +2763,11 @@ function webglInit() {
                 webgl = false;
                 if (loadFinished) {
                     webglFeatures && webglFeatures.clear();
+                    webglOutlineFeatures.clear();
                     for (let i in g.planesOrdered) {
                         const plane = g.planesOrdered[i];
                         delete plane.glMarker;
+                        delete plane.glOutline;
                     }
                 }
             }
@@ -2728,8 +2889,10 @@ function ol_map_init() {
         if (webgl) {
             if (TrackedAircraftPositions > webglIconMapMoveOpacityCrowdedThreshold) {
                 webglLayer.setOpacity(webglIconMapMoveOpacityCrowded)
+                webglOutlineLayer && webglOutlineLayer.setOpacity(webglIconMapMoveOpacityCrowded);
             } else {
                 webglLayer.setOpacity(webglIconMapMoveOpacity)
+                webglOutlineLayer && webglOutlineLayer.setOpacity(webglIconMapMoveOpacity);
             }
         }
     });
@@ -2737,6 +2900,7 @@ function ol_map_init() {
     OLMap.on('moveend', function(event) {
         checkMovement();
         webgl && webglLayer.setOpacity(webglIconOpacity );
+        webgl && webglOutlineLayer && webglOutlineLayer.setOpacity(webglIconOpacity);
     });
 
     OLMap.on(['click', 'dblclick'], function(evt) {
@@ -2912,8 +3076,11 @@ function initMap() {
     // always hide this, it really only shows the number of positions saved
     jQuery('#dump1090_total_history_td').hide();
 
-    if (globeIndex && aggregator) {
+    if ((globeIndex && aggregator) || filterUuid) {
         jQuery('#dump1090_message_rate_td').hide();
+    }
+    if ((globeIndex && aggregator) || (receiverJson && receiverJson.haveReplay)) {
+        jQuery('#RP').show();
     }
 
     locationDotLayer = new ol.layer.Vector({
@@ -3246,6 +3413,9 @@ function initMap() {
                 filterTISB = !filterTISB;
                 refreshFilter();
                 break;
+            case "Y":
+                showReplayBar();
+                break;
             case "u":
                 toggleMilitary();
                 break;
@@ -3352,7 +3522,7 @@ function reaper(all) {
             (
                 (!plane.selected)
                 && plane.seen > reapTimeout
-                && (plane.dataSource != 'adsc' || plane.seen > jaeroTimeout)
+                && ((plane.dataSource != 'adsc' && plane.dataSource != 'sate') || plane.seen > jaeroTimeout)
                 && (plane.dataSource != 'ais' || plane.seen > aisTimeout)
             )
         ) {
@@ -3473,6 +3643,10 @@ function refreshPhoto(selected) {
     if (!selected.dbinfoLoaded) {
         displaySil();
         return;
+    } else if (!selected.registration && !selected.icaoType) {
+        // Neither a registration nor a type is known; the lookup by hex is skipped as well.
+        displaySil();
+        return;
     } else if (false && selected.registration != null && selected.registration.match(/^[0-9]{0,2}\+?[0-9]{0,2}$/)) {
         urlTail = '/hex/' + selected.icao.toUpperCase();
     } else if (selected.registration != null) {
@@ -3544,6 +3718,7 @@ function refreshPhoto(selected) {
 let selCall = null;
 let selIcao = null;
 let selReg = null;
+let selAirline = null;
 
 let somethingSelected = false;
 // Refresh the detail window about the plane
@@ -3642,6 +3817,9 @@ function refreshSelected() {
             jQuery('#selected_registration').updateText("n/a");
         }
     }
+
+    updateSelectedAirline(selected);
+
     let dbFlags = "";
     if (selected.ladd)
         dbFlags += ' <a class="link" target="_blank" href="https://www.faa.gov/pilots/ladd/" rel="noreferrer">LADD</a> / ';
@@ -4030,6 +4208,18 @@ function refreshHighlighted() {
         jQuery('#highlighted_registration').text("n/a");
     }
 
+    let highlightedOperator = null;
+    if (highlighted.getAirline) {
+        highlightedOperator = highlighted.getAirline();
+    } else {
+        highlightedOperator = lookupAirlineForCallsign(highlighted.name, highlighted.registration);
+    }
+    if (highlightedOperator) {
+        jQuery('#highlighted_airline').text(highlightedOperator.n || 'n/a');
+    } else {
+        jQuery('#highlighted_airline').text('n/a');
+    }
+
     jQuery('#highlighted_speed').text(format_speed_long(highlighted.gs, DisplayUnits));
 
     jQuery("#highlighted_altitude").text(format_altitude_long(adjust_baro_alt(highlighted.altitude), highlighted.vert_rate, DisplayUnits));
@@ -4116,6 +4306,20 @@ function refreshFeatures() {
         return xf - yf;
     }
 
+    function compareAlphaCI(xa, ya) {
+        // only used by the airline column for now
+        // assumes ASCII strings from the database
+        if (xa === ya)
+            return 0;
+        xa = xa ? xa.toLowerCase() : '';
+        ya = ya ? ya.toLowerCase() : '';
+        if (xa < ya)
+            return -1;
+        if (xa > ya)
+            return 1;
+        return 0;
+    }
+
     const cols = planeMan.cols = {};
 
     cols.icao = {
@@ -4141,6 +4345,22 @@ function refreshFeatures() {
         },
         html: flightawareLinks,
         text: 'Callsign' };
+    cols.airline = {
+        text: 'Airline',
+        sort: function () { sortBy('airline', compareAlphaCI, function(x) {
+            let operatorData = x.getAirline ? x.getAirline() : lookupAirlineForCallsign(x.name, x.registration);
+            return operatorData ? (operatorData.n || '') : null;
+        }); },
+        value: function(plane) {
+            let operatorData = plane.getAirline ? plane.getAirline() : lookupAirlineForCallsign(plane.name, plane.registration);
+            if (!operatorData) {
+                return '';
+            }
+            let title = operatorData.c ? operatorData.c + (operatorData.r ? ' / ' + '&quot;' + operatorData.r + '&quot;': '') : (operatorData.r || '');
+            return '<span title="' + title + '">' + (operatorData.n || '') + '</span>';
+        },
+        html: true
+    };
     if (routeApiUrl) {
         cols.route = {
             sort: function () { sortBy('route', compareAlpha, function(x) { return x.routeColumn }); },
@@ -4953,7 +5173,7 @@ function adjustInfoBlock() {
         }
 
         jQuery('#selected_infoblock').show();
-        
+
         // Hide Full Details, Flight Activity, and History for UAVs
         if (enableUAV && SelectedPlane && SelectedPlane.isUAV()) {
             jQuery('#feature_landings').hide();
@@ -5709,6 +5929,8 @@ function getFlightAwareModeSLink(code, ident, linkText) {
 }
 
 function getPhotoLink(ac) {
+    if (!ac.registration && !ac.icaoType)
+        return "";
     if (jetphotoLinks) {
         if (ac.registration == null || ac.registration == "")
             return "";
@@ -6070,6 +6292,7 @@ function mapRefresh(redraw) {
             count++;
             const plane = g.planesOrdered[i];
             delete plane.glMarker;
+            delete plane.glOutline;
             // disable mobile limitations when using webGL
             if (plane.selected || (plane.inView && plane.visible && (!onMobile || webgl || (nMapPlanes < 150 && (!plane.onGround || g.zoomLvl > 10))))) {
                 addToMap.push(plane);
@@ -6083,6 +6306,7 @@ function mapRefresh(redraw) {
         for (let i in g.planesOrdered) {
             const plane = g.planesOrdered[i];
             delete plane.glMarker;
+            delete plane.glOutline;
             addToMap.push(plane);
         }
     }
@@ -6099,6 +6323,7 @@ function mapRefresh(redraw) {
     //console.log('maprefresh(): ' + addToMap.length);
     if (webgl) {
         webglFeatures.clear();
+        webglOutlineFeatures.clear();
     }
 
     for (let i in addToMap) {
@@ -6679,7 +6904,7 @@ function updateAddressBar() {
     }
     //console.log(shareLink);
 
-    if (!string && !usp.has('showTrace') && !usp.has('icao')) {
+    if (!string && !usp.has('showTrace') && !usp.has('icao') && !usp.has('replay')) {
         string = initialURL;
     } else {
         string = pathName + string;
@@ -6815,15 +7040,18 @@ async function toggleShowTrace() {
             jQuery('#trace_panel_content').hide();
             jQuery('#trace_no_data').hide();
 
-            ActivityHistory.fetchActiveDates(adIcao).then(function() {
+            // AX-913: parallel fetch — GlobeData historical + the live trace's "today" edge (GlobeData lags
+            // ~25h). Both swallow errors, so neither miss blocks the other.
+            Promise.all([
+                ActivityHistory.fetchHistoricalDates(adIcao),
+                ActivityHistory.fetchTraceDates(adIcao).then(function(d) { ActivityHistory.mergeTraceDates(adIcao, d); }),
+            ]).then(function() {
                 jQuery('#trace_panel_loading').hide();
                 jQuery("#histDatePicker").datepicker("refresh");
                 var currentDateStr = traceDateString || (traceDate ? traceDate.toISOString().split('T')[0] : null);
                 var todayStr = ActivityHistory.toDateStr(new Date());
-                if (ActivityHistory.hasFetched(adIcao) && !ActivityHistory.hasActivity(adIcao) && currentDateStr && currentDateStr < todayStr) {
-                    // Successful fetch returned empty → genuine "no history" state.
-                    // On fetch error nothing is cached, so hasFetched is false here and
-                    // we fall through to the free-stepping fallback instead of mislabelling an outage.
+                // "No history" only when GlobeData answered empty and we're viewing a past date.
+                if (ActivityHistory.fetchedEmpty(adIcao) && currentDateStr && currentDateStr < todayStr) {
                     jQuery('#trace_no_data').show();
                     jQuery('#trace_panel_content').hide();
                 } else {
@@ -6831,12 +7059,6 @@ async function toggleShowTrace() {
                     jQuery('#trace_no_data').hide();
                     shiftTrace();
                 }
-            }).catch(function() {
-                // API failed — hide spinner, show panel, fall back to day stepping
-                jQuery('#trace_panel_loading').hide();
-                jQuery('#trace_panel_content').show();
-                jQuery('#trace_no_data').hide();
-                shiftTrace();
             });
         } else {
             // No ICAO or replay mode — show panel immediately
@@ -7011,20 +7233,11 @@ async function shiftTrace(offset) {
 
         if (offset > 0) {
             targetDate = ActivityHistory.getNextDate(icao, currentDateStr);
-            // No next active date — if before today, jump to today
-            if (!targetDate) {
-                var todayStr = ActivityHistory.toDateStr(new Date());
-                if (currentDateStr < todayStr) {
-                    targetDate = todayStr;
-                }
-            }
         } else if (offset < 0) {
             targetDate = ActivityHistory.getPrevDate(icao, currentDateStr);
-
-            // All dates are fetched in one request — no windowed pagination needed
         }
 
-        // If no date found, stay put
+        // At an end (no next/prev active date) — stay put; nav never lands on an inactive day.
         if (!targetDate) {
             updateHistoryNavButtons();
             return;
@@ -7039,7 +7252,13 @@ async function shiftTrace(offset) {
             if (replay) {
                 setTraceDate({ ts: replay.ts.getTime() });
             } else {
-                setTraceDate({ ts: new Date().getTime() });
+                // AX-913: on a fresh open (traceDate null, not an explicit "today" jump) land on the
+                // aircraft's most-recent active day (high-water) so you start on a day it actually flew,
+                // not a possibly-empty today. No activity / multi-select / "today" jump -> today, as before.
+                // A deep-linked showTrace=<date> sets traceDate up front, so this never overrides it.
+                var mostRecent = (offset != "today" && enableActiveDates && icao)
+                    ? ActivityHistory.mostRecentActiveDate(icao) : null;
+                setTraceDate(mostRecent ? { string: mostRecent } : { ts: new Date().getTime() });
             }
         } else if (offset) {
             setTraceDate({ ts: traceDate.getTime() + offset * 86400 * 1000 });
@@ -7072,11 +7291,8 @@ function updateHistoryNavButtons() {
     if (!enableActiveDates) return;
     const icao = activeDatesIcao();
 
-    // Multi-select (icao null), not fetched yet, or a fetch errored (nothing cached),
-    // or fetched-but-empty (pre-2022-only aircraft). In every case fall back to
-    // free-stepping nav (buttons + datepicker enabled). Without this, buttons could
-    // stay disabled from a previous aircraft's "no activity" state.
-    if (!icao || !ActivityHistory.hasFetched(icao) || !ActivityHistory.hasActivity(icao)) {
+    // No known activity (multi-select, unfetched, error, or empty) -> free-step nav enabled.
+    if (!icao || !ActivityHistory.hasActivity(icao)) {
         jQuery('#trace_back_1d').prop('disabled', false);
         jQuery('#trace_jump_1d').prop('disabled', false);
         jQuery('#histDatePicker').datepicker('enable');
@@ -7088,9 +7304,9 @@ function updateHistoryNavButtons() {
     const currentDateStr = traceDateString || (traceDate ? traceDate.toISOString().split('T')[0] : null);
     if (!currentDateStr) return;
 
+    // Enabled only when there's an actual active day to step to — nav stays strictly on active days.
     var hasPrev = !!ActivityHistory.getPrevDate(icao, currentDateStr);
-    var todayStr = ActivityHistory.toDateStr(new Date());
-    var hasNext = !!ActivityHistory.getNextDate(icao, currentDateStr) || currentDateStr < todayStr;
+    var hasNext = !!ActivityHistory.getNextDate(icao, currentDateStr);
     jQuery('#trace_back_1d').prop('disabled', !hasPrev);
     jQuery('#trace_jump_1d').prop('disabled', !hasNext);
 }
@@ -7701,9 +7917,28 @@ function getTrace(newPlane, hex, options) {
         options.defer = null;
         this.options = null;
     })
-        .fail(function() {
+        .fail(function(jqxhr) {
         const options = this.options;
+        this.options = null;
         const plane = g.planes[options.plane];
+
+        // 403: the access token is missing or expired, for a recent trace as well
+        // as a historical one. Re-mint once and resume. The one-shot
+        // options._globeGateRetried guard prevents a retry storm; a single re-mint fixes
+        // the cookie for every following request. For a bulk list this resumes at
+        // the next item (getTrace pops from options.list) rather than re-fetching
+        // the failed one — acceptable, since the point is to re-arm the cookie.
+        if (jqxhr && jqxhr.status === 403 && !options._globeGateRetried
+            && typeof globeGateActive === 'function' && globeGateActive()
+            && typeof globeGateRefusal === 'function' && globeGateRefusal(jqxhr)) {
+            options._globeGateRetried = true;
+            const retryHex = options.plane;
+            globeEnsureToken(true).then(function() {
+                getTrace(options.list ? null : g.planes[retryHex], retryHex, options);
+            });
+            return;
+        }
+
         if (showTrace)
             legShift(0, plane);
         else
@@ -7715,7 +7950,6 @@ function getTrace(newPlane, hex, options) {
             plane.getAircraftData();
             refreshSelected();
         }
-        this.options = null;
     });
 
     return newPlane;
@@ -7928,6 +8162,7 @@ function drawHeatmap() {
                         case  9: dataSource = 'adsr';     break;
                         case 10: dataSource = 'tisb';     break;
                         case 11: dataSource = 'tisb';     break;
+                        case 14: dataSource = 'sate';     break;
                         default: dataSource = 'unknown';
                     }
                     let hex = (pointsU[i] & 0xFFFFFF).toString(16).padStart(6, '0');
@@ -8121,12 +8356,22 @@ function loadReplay(ts) {
         fetch(chunk.url, { signal: replay.abortController.signal })
             .then(
                 (response) => {
+                    // 403: re-mint the access token once and reload this chunk.
+                    if (response.status === 403 && replay.gateRetriedKey != rKey
+                        && typeof globeGateActive === 'function' && globeGateActive()
+                        && typeof globeGateRefusal === 'function' && globeGateRefusal(response)) {
+                        replay.gateRetriedKey = rKey;
+                        ff();
+                        globeEnsureToken(true).then(function() { loadReplay(ts); });
+                        return;
+                    }
                     if (!response.ok) {
                         throw new Error(`HTTP error, status = ${response.status}`);
                     }
                     response.arrayBuffer()
                         .then((data) => {
                             delete replay.abortController;
+                            delete replay.gateRetriedKey;
                             g.replayCache.add(rKey, data);
                             initReplay(chunk, data);
                             //console.log(`loaded: ${rKey}`);
@@ -8385,6 +8630,7 @@ function replayStep(arg) {
             case 10: type = 'tisb_trackfile';   break;
             case 11: type = 'tisb_other';       break;
             case 12: type = 'mode_ac';          break;
+            case 14: type = 'sate';             break;
             default: type = 'unknown';
         }
         let hex = (pointsU[i] & 0xFFFFFF).toString(16).padStart(6, '0');
@@ -8614,7 +8860,6 @@ function showReplayBar(){
         jQuery('#sidebar_canvas').height('calc(100% - 110px)');
         if (!replay) {
             replay = replayDefaults(new Date());
-            replay.playing = false;
         }
         //ts.setUTCMinutes((parseInt((ts.getUTCMinutes() + 7.5)/15) * 15) % 60);
         let datepickerOptions = {
@@ -8927,11 +9172,20 @@ function setAutoselect() {
     autoSelectClosest();
 }
 function registrationLink(plane) {
-    if (plane.country === 'Brazil') {
-        return `https://sistemas.anac.gov.br/aeronaves/cons_rab_resposta_en.asp?textMarca=${plane.registration}`;
-    } else {
-        return '';
-    }
+    
+    const countryLinks = {
+        Brazil: (reg) => `https://aeronaves.anac.gov.br/aeronaves/cons_rab_resposta_en.asp?textMarca=${reg}`,
+        Australia: (reg) => `https://www.casa.gov.au/search-centre/aircraft-register?reg=${reg.replace(/^VH-/, '')}`,
+        Jamaica: (reg) => `https://www.jcaa.gov.jm/aircraft-registry/${reg}`,
+        Montenegro: (reg) => `https://www.caa.me/en/registri?field_registarska_oznaka1_value=${reg}`,
+        Norway: (reg) => `https://www.luftfartstilsynet.no/aktorer/norges-luftfartoyregister/registrerte-luftfartoy/?mark=${reg}`,
+        Iceland: (reg) => `https://island.is/en/aircraft-registry?aq=${reg.replace(/^TF-/, '')}`,
+        "New Zealand": (reg) => `https://www.aviation.govt.nz/aircraft/aircraft-registration/aircraft-register-search/ShowDetails/${reg.replace(/^ZK-/, '')}`,
+        "United States": (reg) => `https://registry.faa.gov/AircraftInquiry/Search/NNumberResult?nNumberTxt=${reg.slice(1)}`
+    };
+
+    const generator = countryLinks[plane.country];
+    return generator ? generator(plane.registration) : '';
 }
 
 
@@ -9130,7 +9384,7 @@ function loadEGM() {
 }
 function adjust_geom_alt(alt, pos) {
     if (geomUseEGM && egmLoaded) {
-        if (alt == null) {
+        if (alt == null || pos == null) {
             return alt;
         }
         return egm96.ellipsoidToEgm96(pos[1], pos[0], alt * 0.3048) / 0.3048;

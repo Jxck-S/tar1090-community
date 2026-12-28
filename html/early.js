@@ -222,10 +222,10 @@ if (usp.has('reset')) {
     resetSettings();
 }
 
-const feed = usp.get('feed');
-if (feed != null) {
-    console.log('feed: ' + feed);
-    let split = feed.split(',');
+if (usp.has('feed')) {
+    uuid = usp.get('feed');
+    console.log('feed: ' + uuid);
+    let split = uuid.split(',');
     if (split.length > 0) {
         uuid = [];
         for (let i in split) {
@@ -240,9 +240,24 @@ if (feed != null) {
     } else {
         console.error('uuid / feed fail!');
     }
+    const feedAsUuid = false;
+    if (feedAsUuid) {
+        filterUuid = uuid;
+        uuid = null;
+    }
 }
 if (usp.has('uuid')) {
     filterUuid = usp.get('uuid');
+    console.log('uuid: ' + filterUuid);
+    let split = filterUuid.split(',');
+    if (split.length > 0) {
+        filterUuid = [];
+        for (let i in split) {
+            filterUuid.push(encodeURIComponent(split[i]));
+        }
+    } else {
+        console.error('uuid / feed fail!');
+    }
 }
 if (usp.has('tfrs')) {
     tfrs = true;
@@ -262,12 +277,6 @@ if (customTiles)
     loStore['customTiles'] = customTiles;
 if (customTiles == 'remove')
     loStore.removeItem('customTiles');
-
-const bingKey = usp.get('BingMapsAPIKey');
-if (bingKey)
-    loStore['bingKey'] = bingKey;
-if (bingKey == 'remove')
-    loStore.removeItem('bingKey');
 
 if (usp.has('l3harris') || usp.has('ift')) {
     l3harris = true;
@@ -472,13 +481,33 @@ if (uuid) {
 
 
 let heatmapLoadingState = {};
-function loadHeatChunk() {
-    if (heatmapLoadingState.index >= heatChunks.length) {
-        heatmapDefer.resolve();
-        return; // done, stop recursing
+let heatmapGateRetried = {};
+
+// turnstile-gate.js resolves its state at DOMContentLoaded, so a request that
+// fails while the page is still parsing has to consult it later.
+function heatmapWhenGateReady(fn) {
+    if (document.readyState == 'loading') {
+        document.addEventListener('DOMContentLoaded', fn);
+    } else {
+        fn();
+    }
+}
+
+// retryNum re-requests one chunk rather than taking the next off the queue.
+function loadHeatChunk(retryNum) {
+    let num;
+    if (retryNum != null) {
+        num = retryNum;
+    } else {
+        if (heatmapLoadingState.index >= heatChunks.length) {
+            heatmapDefer.resolve();
+            return; // done, stop recursing
+        }
+        num = heatmapLoadingState.index;
+        heatmapLoadingState.index++;
     }
 
-    let time = new Date(heatmapLoadingState.start + heatmapLoadingState.index * heatmapLoadingState.interval);
+    let time = new Date(heatmapLoadingState.start + num * heatmapLoadingState.interval);
     let sDate = sDateString(time);
     let index = 2 * time.getUTCHours() + Math.floor(time.getUTCMinutes() / 30);
 
@@ -490,10 +519,9 @@ function loadHeatChunk() {
     let req = jQuery.ajax({
         url: URL,
         method: 'GET',
-        num: heatmapLoadingState.index,
+        num: num,
         xhr: arraybufferRequest,
     });
-    heatmapLoadingState.index++;
 
     const sliceEnd = new Date(time.getTime() + (30 * 60 - 1) * 1000);
     console.log(zDateString(time) + ' ' + zuluTime(time) + ' - ' + zuluTime(sliceEnd) + ' ' + URL);
@@ -505,6 +533,22 @@ function loadHeatChunk() {
         loadHeatChunk();
     });}
     {req.fail(function(jqxhr, status, error) {
+        // The gate's 403: re-mint the access token once and re-request this
+        // chunk. Any other 403 is handled as a failed chunk.
+        const num = this.num;
+        if (jqxhr && jqxhr.status === 403 && !heatmapGateRetried[num]) {
+            heatmapGateRetried[num] = true;
+            heatmapWhenGateReady(function() {
+                if (typeof globeGateActive != 'function' || !globeGateActive()
+                    || typeof globeGateRefusal != 'function' || !globeGateRefusal(jqxhr)
+                    || typeof globeEnsureToken != 'function') {
+                    loadHeatChunk();
+                    return;
+                }
+                globeEnsureToken(true).then(function() { loadHeatChunk(num); });
+            });
+            return;
+        }
         loadHeatChunk();
     });}
 }
@@ -522,6 +566,7 @@ if (!heatmap) {
     heatChunks = Array(numChunks).fill(null);
     heatPoints = Array(numChunks).fill(null);
     // load chunks sequentially via recursion:
+    heatmapGateRetried = {};
     heatmapLoadingState.index = 0;
     heatmapLoadingState.interval = interval;
     heatmapLoadingState.start = start;
@@ -532,7 +577,7 @@ if (!heatmap) {
 
     // 2 async chains of heat chunk loading:
     loadHeatChunk();
-    setTimeout(loadHeatChunk, 500);
+    setTimeout(function() { loadHeatChunk(); }, 500);
 
 }
 
